@@ -1,4 +1,115 @@
 #!/usr/bin/env python3
+"""
+ITSM Weekly Health Report Generator - AI-Powered Edition
+==========================================================
+Fetches ticket/incident/change data from Freshservice, ServiceNow, and/or
+Jira Service Management, computes SLA compliance, MTTR, recurring issues /
+root causes, change success rate, and service availability, then layers
+AI analysis on top: a business-friendly executive summary, statistical
+anomaly detection (compared against prior weeks - not itself), AI root-cause
+reasoning for anything flagged, a short predictive forecast, and AI-augmented
+recommendations - alongside the deterministic rule-based risk/action-item
+list, which always runs regardless of AI availability so action items never
+silently disappear if a key is missing or an API call fails.
+
+Produces a PDF (charts, risk areas, recommendations, action items) and
+emails it out. No file this script writes will ever silently overwrite a
+previous report - see `safe_path()`.
+
+Freshservice-specific behavior (matches ttnmssupport's own reporting
+conventions, not generic guesses):
+  - Tickets are scoped to one client via Freshservice Department lookup.
+  - Issue-bucket classification uses the real `issue_bucket` custom field
+    when present, falling back to keyword-guessing only if it's missing.
+  - MTTR uses the tracked `effort_required_to_resolve_in_mins` custom field
+    when present, falling back to created->resolved wall-clock time otherwise.
+  - Tickets tagged issue_bucket="Merged" are excluded from every total
+    (but still shown as a line item in the raw bucket breakdown).
+  - Date filters are converted from local calendar days (Asia/Kolkata by
+    default) to UTC instants, matching what you'd see in the Freshservice UI
+    - see FRESHSERVICE_TIMEZONE below.
+
+Anomaly detection note: baselines are computed from PRIOR weeks only, never
+including the current week being evaluated. (An earlier draft of this AI
+layer compared the current week against a history list that already
+included itself, which made every anomaly check structurally unable to
+fire - verified broken with a reproduction case: a 95%->60% SLA crash went
+undetected. That bug is fixed here.)
+
+------------------------------------------------------------------------
+INSTALL
+------------------------------------------------------------------------
+pip install requests matplotlib reportlab pytz numpy
+
+------------------------------------------------------------------------
+CONFIG  (env vars, or edit the defaults below)
+------------------------------------------------------------------------
+# Freshservice
+FRESHSERVICE_DOMAIN, FRESHSERVICE_API_KEY   defaults already set to ttnmssupport
+
+# Tickets are scoped by BOTH of the two independent dimensions below,
+# combined with AND when both resolve - Department identifies the CLIENT,
+# Group identifies the internal TEAM handling their tickets (e.g. CloudFalcons).
+# Either alone still works if that's all you configure.
+FRESHSERVICE_COMPANY_NAME    optional - client/Department name; if unset, falls
+                              back to whatever --client you pass
+FRESHSERVICE_DEPARTMENT_ID   optional - set directly once you know it, to skip
+                              the Department name lookup entirely
+FRESHSERVICE_GROUP_NAME      optional - internal team/Group name, default "CloudFalcons"
+FRESHSERVICE_GROUP_ID        optional - set directly once you know it (default
+                              already set to CloudFalcons's ID, 6000189254), to
+                              skip the Group name lookup entirely
+FRESHSERVICE_TIMEZONE        local timezone for day-boundary conversion, default
+                              "Asia/Kolkata"
+
+# ServiceNow
+SERVICENOW_INSTANCE      e.g. "acmecorp"  -> https://acmecorp.service-now.com
+SERVICENOW_USER, SERVICENOW_PASSWORD
+
+# Jira Service Management
+JIRA_BASE_URL             e.g. "https://acmecorp.atlassian.net"
+JIRA_EMAIL, JIRA_API_TOKEN
+JIRA_PROJECT_KEY           e.g. "ITSM"
+
+# AI - all ON by default now (fully AI-powered per your request). Each is
+# independently toggleable and each gracefully falls back to non-AI behavior
+# if ANTHROPIC_API_KEY is missing or a call fails - nothing crashes, nothing
+# is silently overclaimed in the email (it only mentions what actually ran).
+AI_SUMMARY_ENABLED        executive summary rewritten in business prose
+AI_ANOMALY_DETECTION      statistical checks vs prior-week baseline (free -
+                          pure math, no API call; only the explanation below
+                          costs anything)
+AI_ROOT_CAUSE_ANALYSIS    AI explanation of *why*, only runs if an anomaly
+                          was actually found
+AI_PREDICTIVE_INSIGHTS    short next-week forecast from the trend line
+AI_RECOMMENDATIONS        AI-augmented recommendations, shown alongside
+                          (not instead of) the deterministic rule-based list
+ANTHROPIC_API_KEY         required for AI features (unset = they no-op). Get
+                          one at https://platform.claude.com
+ANTHROPIC_MODEL           defaults to claude-sonnet-5
+AI_TIMEOUT                seconds before an AI call gives up, default 30
+
+Rough cost with everything on: a handful of small API calls per run
+(summary + up to 3 more only when there's something to analyze) - a few
+cents per run at current Sonnet 5 pricing, at the very most.
+
+# Email - all required unless --skip-email (see .env.example)
+SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD
+REPORT_FROM_EMAIL, REPORT_TO_EMAILS, REPORT_CC_EMAILS (optional, comma-separated)
+
+------------------------------------------------------------------------
+USAGE
+------------------------------------------------------------------------
+Copy .env.example to .env, fill in your credentials, then `source .env`
+(or use your process manager's env support) before running:
+
+python itsm_health_report.py                               # prompts for company name, then runs last week + emails
+python itsm_health_report.py --demo                        # no credentials needed, generates + tries to email
+python itsm_health_report.py --demo --skip-email           # generate only, no email (safe for testing)
+python itsm_health_report.py --client "TataPlay Pulse"     # non-interactive, for cron/automation
+python itsm_health_report.py --anthropic-key sk-ant-...    # turns on the AI-polished executive summary (or set ANTHROPIC_API_KEY)
+python itsm_health_report.py --no-ai-summary                # explicitly stay on the free rule-based summary
+"""
 
 import argparse
 import base64
@@ -34,7 +145,7 @@ from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table,
 # ============================================================================
 
 FRESHSERVICE_DOMAIN = os.environ.get("FRESHSERVICE_DOMAIN", "ttnmssupport")
-FRESHSERVICE_API_KEY = os.environ.get("FRESHSERVICE_API_KEY", "xxxxxxxxxxx")
+FRESHSERVICE_API_KEY = os.environ.get("FRESHSERVICE_API_KEY", "")
 
 # Freshservice date filters need to match the *local* calendar day as seen in
 # the Freshservice UI, then get converted to UTC for the API query - matching
@@ -77,18 +188,21 @@ AI_ANOMALY_DETECTION = os.environ.get("AI_ANOMALY_DETECTION", "true").lower() ==
 AI_ROOT_CAUSE_ANALYSIS = os.environ.get("AI_ROOT_CAUSE_ANALYSIS", "true").lower() == "true"
 AI_PREDICTIVE_INSIGHTS = os.environ.get("AI_PREDICTIVE_INSIGHTS", "true").lower() == "true"
 AI_RECOMMENDATIONS = os.environ.get("AI_RECOMMENDATIONS", "true").lower() == "true"
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY",
-    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = "claude-sonnet-5"
 AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT", "30"))
 
 # Gmail app password format (16 chars in 4 groups) - defaulting to Gmail's SMTP.
+# All of SMTP_USER/PASSWORD/REPORT_FROM_EMAIL/REPORT_TO_EMAILS are required env vars -
+# no defaults, so the script fails fast (see send_email) instead of silently emailing
+# from/to whoever happened to be hardcoded here.
 SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
-SMTP_USER = os.environ.get("SMTP_USER", "xxxxxxxxxxxxxxxxxxxxxxxx")
-SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "xxxxxxxxxxxxxxxx").replace(" ", "")
-REPORT_FROM_EMAIL = os.environ.get("REPORT_FROM_EMAIL", "xxxxxxxxxxxxxxxxxxxxxxxx")
-REPORT_TO_EMAILS = [e.strip() for e in os.environ.get("REPORT_TO_EMAILS", "xxxxxxxxxxxxxxxxxxx").split(",") if e.strip()]
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "").replace(" ", "")
+REPORT_FROM_EMAIL = os.environ.get("REPORT_FROM_EMAIL", "")
+REPORT_TO_EMAILS = [e.strip() for e in os.environ.get("REPORT_TO_EMAILS", "").split(",") if e.strip()]
+REPORT_CC_EMAILS = [e.strip() for e in os.environ.get("REPORT_CC_EMAILS", "").split(",") if e.strip()]
 REPORT_CC_EMAILS = [e.strip() for e in os.environ.get("REPORT_CC_EMAILS", "").split(",") if e.strip()]
 
 RAG_THRESHOLDS = {"High": 5, "Medium": 20, "Low": 75}
@@ -112,7 +226,7 @@ ISSUE_BUCKET_KEYWORDS = {
     "Notification": ["notification", "alert not received", "email not sent"],
     "Queue Stuck": ["queue stuck", "queue backlog"],
     "Read Write I/O": ["read write", "disk i/o", "io wait"],
-    "Slow Queries": ["slow quer", " timeout"],
+    "Slow Queries": ["slow quer", "query timeout"],
     "Threat Alert": ["threat", "malware", "intrusion", "security alert"],
     "Unexpected Process State": ["process crash", "unexpected state", "process down"],
     "Unhealthy Hosts": ["unhealthy host", "host down"],
@@ -1659,7 +1773,7 @@ def main():
     parser.add_argument("--skip-email", action="store_true",
                          help="Generate the report only - do not send it (email now sends by default)")
     parser.add_argument("--anthropic-key", default=None,
-                         help="Anthropic API key (overrides ANTHROPIC_API_KEY / the baked-in default). "
+                         help="Anthropic API key (overrides ANTHROPIC_API_KEY). "
                               "Every AI feature falls back to non-AI behavior automatically without one.")
     parser.add_argument("--no-ai-summary", action="store_true", help="Disable the AI-polished summary")
     parser.add_argument("--no-ai-anomalies", action="store_true", help="Disable anomaly detection")
@@ -1670,6 +1784,13 @@ def main():
                          help="Turn off every AI feature at once - equivalent to all --no-ai-* flags "
                               "combined; falls back entirely to the deterministic rule-based report")
     args = parser.parse_args()
+
+    if not args.demo and args.source in ("freshservice", "all") and not FRESHSERVICE_API_KEY:
+        parser.error("FRESHSERVICE_API_KEY is not set. Copy .env.example to .env, fill in your "
+                     "credentials, and export them (or use --demo to test without real credentials).")
+    if not args.skip_email and not (SMTP_USER and SMTP_PASSWORD and REPORT_FROM_EMAIL and REPORT_TO_EMAILS):
+        parser.error("Email is not configured (SMTP_USER/SMTP_PASSWORD/REPORT_FROM_EMAIL/REPORT_TO_EMAILS). "
+                     "Set these in .env, or pass --skip-email to generate the report without sending it.")
 
     global ANTHROPIC_API_KEY, AI_SUMMARY_ENABLED, AI_ANOMALY_DETECTION, AI_ROOT_CAUSE_ANALYSIS, \
            AI_PREDICTIVE_INSIGHTS, AI_RECOMMENDATIONS
