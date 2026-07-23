@@ -1,106 +1,144 @@
-# ITSM Weekly Health Report Generator - AI-Powered Edition
-==========================================================
-Fetches ticket/incident/change data from Freshservice, ServiceNow, and/or
-Jira Service Management, computes SLA compliance, MTTR, recurring issues /
-root causes, change success rate, and service availability, then layers
-AI analysis on top: a business-friendly executive summary, statistical
-anomaly detection (compared against prior weeks - not itself), AI root-cause
-reasoning for anything flagged, a short predictive forecast, and AI-augmented
-recommendations - alongside the deterministic rule-based risk/action-item
-list, which always runs regardless of AI availability so action items never
-silently disappear if a key is missing or an API call fails.
+# Prompt History — itsm_health_report.py
 
-Produces a PDF (charts, risk areas, recommendations, action items) and
-emails it out. No file this script writes will ever silently overwrite a
-previous report - see `safe_path()`.
+--------------------------------------------------------------
 
-Freshservice-specific behavior (matches ttnmssupport's own reporting
-conventions, not generic guesses):
-  - Tickets are scoped to one client via Freshservice Department lookup.
-  - Issue-bucket classification uses the real `issue_bucket` custom field
-    when present, falling back to keyword-guessing only if it's missing.
-  - MTTR uses the tracked `effort_required_to_resolve_in_mins` custom field
-    when present, falling back to created->resolved wall-clock time otherwise.
-  - Tickets tagged issue_bucket="Merged" are excluded from every total
-    (but still shown as a line item in the raw bucket breakdown).
-  - Date filters are converted from local calendar days (Asia/Kolkata by
-    default) to UTC instants, matching what you'd see in the Freshservice UI
-    - see FRESHSERVICE_TIMEZONE below.
+### Prompt 1 — Initial build
 
-Anomaly detection note: baselines are computed from PRIOR weeks only, never
-including the current week being evaluated. (An earlier draft of this AI
-layer compared the current week against a history list that already
-included itself, which made every anomaly check structurally unable to
-fire - verified broken with a reproduction case: a 95%->60% SLA crash went
-undetected. That bug is fixed here.)
+"Build a Python script that generates a weekly ITSM health report from
+Freshservice ticket data. It should compute SLA compliance, MTTR, recurring
+issues/root causes, change success rate, and service availability, then
+output a PDF and email it out."
 
-------------------------------------------------------------------------
-INSTALL
-------------------------------------------------------------------------
-pip install requests matplotlib reportlab pytz numpy
+--------------------------------------------------------------
 
-------------------------------------------------------------------------
-CONFIG  (env vars, or edit the defaults below)
-------------------------------------------------------------------------
-# Freshservice
-FRESHSERVICE_DOMAIN, FRESHSERVICE_API_KEY   defaults already set to ttnmssupport
+### Prompt 2 — Freshservice-specific scoping and conventions
 
-# Tickets are scoped by BOTH of the two independent dimensions below,
-# combined with AND when both resolve - Department identifies the CLIENT,
-# Group identifies the internal TEAM handling their tickets (e.g. CloudFalcons).
-# Either alone still works if that's all you configure.
-FRESHSERVICE_COMPANY_NAME    optional - client/Department name; if unset, falls
-                              back to whatever --client you pass
-FRESHSERVICE_DEPARTMENT_ID   optional - set directly once you know it, to skip
-                              the Department name lookup entirely
-FRESHSERVICE_GROUP_NAME      optional - internal team/Group name, default "CloudFalcons"
-FRESHSERVICE_GROUP_ID        optional - set directly once you know it (default
-                              already set to CloudFalcons's ID, 6000189254), to
-                              skip the Group name lookup entirely
-FRESHSERVICE_TIMEZONE        local timezone for day-boundary conversion, default
-                              "Asia/Kolkata"
+"This needs to match our actual Freshservice setup not generic assumptions.
+Scope tickets to one client via the Freshservice Department and also filter
+by our internal team's Group (CloudFalcons) — combine both with AND when
+they're set. Use the real `issue_bucket` custom field for issue
+classification when it's present instead of guessing from keywords and use
+`effort_required_to_resolve_in_mins` for MTTR when it's tracked, falling
+back to created, resolved wall-clock time otherwise."
 
-# ServiceNow
-SERVICENOW_INSTANCE      e.g. "acmecorp"  -> https://acmecorp.service-now.com
-SERVICENOW_USER, SERVICENOW_PASSWORD
+--------------------------------------------------------------
 
-# Jira Service Management
-JIRA_BASE_URL             e.g. "https://acmecorp.atlassian.net"
-JIRA_EMAIL, JIRA_API_TOKEN
-JIRA_PROJECT_KEY           e.g. "ITSM"
+### Prompt 3 — Timezone correctness
 
-# AI - all ON by default now (fully AI-powered per your request). Each is
-# independently toggleable and each gracefully falls back to non-AI behavior
-# if ANTHROPIC_API_KEY is missing or a call fails - nothing crashes, nothing
-# is silently overclaimed in the email (it only mentions what actually ran).
-AI_SUMMARY_ENABLED        executive summary rewritten in business prose
-AI_ANOMALY_DETECTION      statistical checks vs prior-week baseline (free -
-                          pure math, no API call; only the explanation below
-                          costs anything)
-AI_ROOT_CAUSE_ANALYSIS    AI explanation of *why*, only runs if an anomaly
-                          was actually found
-AI_PREDICTIVE_INSIGHTS    short next-week forecast from the trend line
-AI_RECOMMENDATIONS        AI-augmented recommendations, shown alongside
-                          (not instead of) the deterministic rule-based list
-ANTHROPIC_API_KEY         defaults to the key you provided. Get a new one at
-                          https://platform.claude.com if you need to rotate.
-ANTHROPIC_MODEL           defaults to claude-sonnet-5
-AI_TIMEOUT                seconds before an AI call gives up, default 30
+"Date filters need to match local calendar days as seen in the Freshservice
+UI (Asia/Kolkata) not UTC — convert local day boundaries to UTC instants
+before querying, and convert all ticket timestamps to IST for display."
 
-Rough cost with everything on: a handful of small API calls per run
-(summary + up to 3 more only when there's something to analyze) - a few
-cents per run at current Sonnet 5 pricing, at the very most.
+--------------------------------------------------------------
 
-# Email - defaults already set (Gmail SMTP, xyz@tothenew.com both ends)
-SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD
-REPORT_FROM_EMAIL, REPORT_TO_EMAILS, REPORT_CC_EMAILS (optional, comma-separated)
+### Prompt 4 — Excluded bucket handling
 
-------------------------------------------------------------------------
-USAGE
-------------------------------------------------------------------------
-python itsm_health_report.py                               # prompts for company name, then runs last week + emails
-python itsm_health_report.py --demo                        # no credentials, generates + tries to email
-python itsm_health_report.py --demo --skip-email           # generate only, no email (safe for testing)
-python itsm_health_report.py --client "TataPlay Pulse"     # non-interactive, for cron/automation
-python itsm_health_report.py --anthropic-key sk-ant-...    # turns on the AI-polished executive summary
-python itsm_health_report.py --no-ai-summary                # explicitly stay on the free rule-based summary
+"Tickets tagged `issue_bucket = Merged` should be excluded from every total
+in the report, but still show up as a line item in the raw bucket
+breakdown so we're not hiding data, just not double-counting it."
+
+--------------------------------------------------------------
+
+### Prompt 5 — Match the original report template
+
+"Split the issue-bucket breakdown into two tables like our original Weekly
+Health Report template — one for Infrastructure buckets and one for
+Application Support (Incident / SR)."
+
+--------------------------------------------------------------
+
+### Prompt 6 — Multi-source support
+
+"Add support for ServiceNow and Jira Service Management as alternate/
+additional data sources, selectable with a `--source` flag
+(freshservice / servicenow / jira / all), each with its own connector and
+normalized ticket shape."
+
+--------------------------------------------------------------
+
+### Prompt 7 — Demo mode and safe testing
+
+"Add a `--demo` mode that generates realistic synthetic ticket data so the
+script can be run and tested without real credentials, and a
+`--skip-email` flag so it can be tested without actually sending mail."
+
+--------------------------------------------------------------
+
+### Prompt 8 — Trend history and week-over-week comparison
+
+"Persist each week's metrics locally so we can show a weekly comparison —
+track ticket volume, resolution counts, MTTR, priority mix, and bucket
+counts over the last several weeks, and compute a week-over-week trend."
+
+--------------------------------------------------------------
+
+### Prompt 9 — Never overwrite report files
+
+"Make sure re-running the script for the same week never silently
+overwrites a previous PDF. if the output
+file already exists."
+
+--------------------------------------------------------------
+
+### Prompt 10 — Better API error messages
+
+"When the Freshservice API call fails, don't just print the status code —
+give a useful message. Especially for 401 vs 403: 403 usually means IP
+allowlisting, an agent role/permission issue, or a plan-level restriction,
+so say that explicitly."
+
+--------------------------------------------------------------
+
+### Prompt 11 — Add an AI-polished executive summary
+
+"On top of the rule-based summary add an optional AI layer using the
+Anthropic API that rewrites it in business-friendly prose for a
+non-technical executive audience. Keep the rule-based version as the
+fallback if there's no API key or the call fails, and add
+`--anthropic-key` / `--no-ai-summary` flags."
+
+--------------------------------------------------------------
+
+### Prompt 12 — Expand the AI layer
+
+"Add more AI features on top of the summary: statistical anomaly detection
+against the historical baseline, AI root-cause reasoning for anything
+flagged as anomalous, a short predictive forecast for next week, and
+AI-augmented recommendations shown alongside.
+
+--------------------------------------------------------------
+
+### Prompt 13 — Turn AI on by default + document cost
+
+"Switch all the AI features to be ON by default now fully AI-powered
+out of the box since each one already degrades without a key."
+
+--------------------------------------------------------------
+
+
+### Prompt 14 — Make email send by default
+
+"Flip the email behavior it should send by default now instead of
+requiring an opt-in flag. Rename the flag to `--skip-email` for people who
+just want to generate the PDF without sending it."
+
+--------------------------------------------------------------
+
+### Prompt 15 — PDF polish
+
+"Improve the PDF output — add charts for priority breakdown, bucket
+breakdown, MTTR by bucket, week-over-week comparison, and bucket trend
+over time. Add RAG (red/amber/green) color coding on the priority table,
+section banners, our logo in the header, and consistent styled tables
+throughout."
+
+--------------------------------------------------------------
+
+### Prompt 16 — Documentation pass
+
+"Add a full module covering install steps, all the config env
+vars (Freshservice, ServiceNow, Jira, AI, email), and example usage for
+`--demo`, `--skip-email`, `--client`, and the AI flags so anyone on the
+team can pick this up without reading the whole script."
+
+--------------------------------------------------------------
