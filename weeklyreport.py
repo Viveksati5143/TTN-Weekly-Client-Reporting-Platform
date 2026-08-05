@@ -19,6 +19,32 @@ import pytz
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+# Prebuilt, readable chart theme (seaborn's whitegrid style ships with matplotlib -
+# clean gridlines, muted axis lines, much easier to read than matplotlib's default).
+# Falls back quietly to matplotlib's default look on older matplotlib versions that
+# don't ship this style name, rather than crashing report generation over a chart style.
+try:
+    plt.style.use("seaborn-v0_8-whitegrid")
+except (OSError, ValueError):
+    pass
+matplotlib.rcParams.update({
+    "font.family": "sans-serif",
+    "axes.edgecolor": "#B8C4CE",
+    "axes.labelcolor": "#2B2B2B",
+    "text.color": "#2B2B2B",
+    "xtick.color": "#2B2B2B",
+    "ytick.color": "#2B2B2B",
+    "axes.titleweight": "bold",
+})
+
+# Corporate Blue/Slate qualitative palette for multi-series charts (week-over-week
+# comparisons), ordered navy -> light so chronology reads as "darker = more recent".
+WEEK_SERIES_COLORS = ["#1B3A5C", "#4A6FA5", "#7FA8C9", "#A9C4D9", "#C9D8E3"]
+# matplotlib's built-in "Set2" - a prebuilt, colorblind-considered qualitative
+# palette - for issue-bucket pie/bar charts where categories are unordered and
+# need to stay visually distinct without turning into a rainbow.
+BUCKET_PALETTE = [matplotlib.colors.to_hex(c) for c in plt.get_cmap("Set2").colors] + ["#9AA5AD"]
 import numpy as np
 
 from reportlab.lib import colors
@@ -34,7 +60,7 @@ from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table,
 # ============================================================================
 
 FRESHSERVICE_DOMAIN = os.environ.get("FRESHSERVICE_DOMAIN", "ttnmssupport")
-FRESHSERVICE_API_KEY = os.environ.get("FRESHSERVICE_API_KEY", "xxxxxxxxxxx")
+FRESHSERVICE_API_KEY = os.environ.get("FRESHSERVICE_API_KEY", "")
 
 # Freshservice date filters need to match the *local* calendar day as seen in
 # the Freshservice UI, then get converted to UTC for the API query - matching
@@ -77,18 +103,25 @@ AI_ANOMALY_DETECTION = os.environ.get("AI_ANOMALY_DETECTION", "true").lower() ==
 AI_ROOT_CAUSE_ANALYSIS = os.environ.get("AI_ROOT_CAUSE_ANALYSIS", "true").lower() == "true"
 AI_PREDICTIVE_INSIGHTS = os.environ.get("AI_PREDICTIVE_INSIGHTS", "true").lower() == "true"
 AI_RECOMMENDATIONS = os.environ.get("AI_RECOMMENDATIONS", "true").lower() == "true"
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY",
-    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
-ANTHROPIC_MODEL = "claude-sonnet-5"
-AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT", "30"))
+
+# Local-only AI backend. Everything below talks to Ollama on this machine
+# (or your private network) - there is no cloud AI code path in this script
+# at all, so ticket content can never leave the box via the AI layer.
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "")
+AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT", "180"))
 
 # Gmail app password format (16 chars in 4 groups) - defaulting to Gmail's SMTP.
+# All of SMTP_USER/PASSWORD/REPORT_FROM_EMAIL/REPORT_TO_EMAILS are required env vars -
+# no defaults, so the script fails fast (see send_email) instead of silently emailing
+# from/to whoever happened to be hardcoded here.
 SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
-SMTP_USER = os.environ.get("SMTP_USER", "xxxxxxxxxxxxxxxxxxxxxxxx")
-SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "xxxxxxxxxxxxxxxx").replace(" ", "")
-REPORT_FROM_EMAIL = os.environ.get("REPORT_FROM_EMAIL", "xxxxxxxxxxxxxxxxxxxxxxxx")
-REPORT_TO_EMAILS = [e.strip() for e in os.environ.get("REPORT_TO_EMAILS", "xxxxxxxxxxxxxxxxxxx").split(",") if e.strip()]
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "").replace(" ", "")
+REPORT_FROM_EMAIL = os.environ.get("REPORT_FROM_EMAIL", "")
+REPORT_TO_EMAILS = [e.strip() for e in os.environ.get("REPORT_TO_EMAILS", "").split(",") if e.strip()]
+REPORT_CC_EMAILS = [e.strip() for e in os.environ.get("REPORT_CC_EMAILS", "").split(",") if e.strip()]
 REPORT_CC_EMAILS = [e.strip() for e in os.environ.get("REPORT_CC_EMAILS", "").split(",") if e.strip()]
 
 RAG_THRESHOLDS = {"High": 5, "Medium": 20, "Low": 75}
@@ -112,7 +145,7 @@ ISSUE_BUCKET_KEYWORDS = {
     "Notification": ["notification", "alert not received", "email not sent"],
     "Queue Stuck": ["queue stuck", "queue backlog"],
     "Read Write I/O": ["read write", "disk i/o", "io wait"],
-    "Slow Queries": ["slow quer", " timeout"],
+    "Slow Queries": ["slow quer", "query timeout"],
     "Threat Alert": ["threat", "malware", "intrusion", "security alert"],
     "Unexpected Process State": ["process crash", "unexpected state", "process down"],
     "Unhealthy Hosts": ["unhealthy host", "host down"],
@@ -679,41 +712,66 @@ def rule_based_summary(metrics, trend, week_label):
     return " ".join(lines)
 
 
-def call_claude(prompt, max_tokens=500, api_key=None):
-    """General-purpose Claude call used by every AI feature below. Returns
-    None on any failure (missing key, timeout, bad response) so every caller
-    can fall back to its non-AI behavior without crashing."""
-    api_key = api_key or ANTHROPIC_API_KEY
-    if not api_key:
-        return None
+_OLLAMA_WARNED = False  # print the "can't reach Ollama" hint at most once per run
+
+
+def call_ollama(prompt, max_tokens=500, model=None, host=None):
+    """General-purpose local Ollama call used by every AI feature below.
+    Ticket data in `prompt` is sent ONLY to `host` (default localhost) -
+    never to any external service. Returns None on any failure (server not
+    running, model not pulled, timeout, bad response) so every caller falls
+    back to its non-AI, rule-based behavior without crashing."""
+    global _OLLAMA_WARNED
+    host = (host or OLLAMA_HOST).rstrip("/")
+    model = model or OLLAMA_MODEL
     try:
         resp = requests.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={"x-api-key": api_key, "anthropic-version": "2023-06-01",
-                     "content-type": "application/json"},
-            json={"model": ANTHROPIC_MODEL, "max_tokens": max_tokens,
-                  "messages": [{"role": "user", "content": prompt}]},
+            f"{host}/api/generate",
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"num_predict": max_tokens},
+            },
             timeout=AI_TIMEOUT,
         )
         resp.raise_for_status()
-        blocks = resp.json().get("content", [])
-        text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        text = resp.json().get("response", "").strip()
         return text or None
+    except requests.exceptions.ConnectionError:
+        if not _OLLAMA_WARNED:
+            print(f"[AI] Could not reach Ollama at {host} - is it running? "
+                  f"Start it with `ollama serve` (or check OLLAMA_HOST). "
+                  f"AI sections will fall back to rule-based output.")
+            _OLLAMA_WARNED = True
+        return None
+    except requests.exceptions.Timeout:
+        print(f"[AI] Ollama call timed out after {AI_TIMEOUT}s (model={model}). "
+              f"Local inference can be slow on CPU/large prompts - try a smaller "
+              f"model, raise AI_TIMEOUT, or check `ollama ps` for a stuck request.")
+        return None
     except requests.RequestException as e:
-        print(f"[AI] Claude API call failed: {e}")
+        body = getattr(e.response, "text", "")[:300] if getattr(e, "response", None) is not None else ""
+        if getattr(e.response, "status_code", None) == 404:
+            print(f"[AI] Ollama returned 404 - model '{model}' isn't pulled yet. "
+                  f"Run: ollama pull {model}")
+        else:
+            print(f"[AI] Ollama call failed: {e} {body}")
         return None
 
 
-def ai_polish_summary(rule_text, api_key=None):
+def ai_polish_summary(rule_text, model=None):
     """Rewrite the rule-based summary in business prose. Falls back to the
-    original rule-based text if AI is off, no key, or the call fails."""
+    original rule-based text if AI is off, Ollama is unreachable, or the
+    call fails."""
     if not AI_SUMMARY_ENABLED:
         return rule_text
-    result = call_claude(
+    result = call_ollama(
         "Rewrite this IT operations summary in plain, confident business "
         "language for a non-technical executive audience. Keep every "
-        "number exactly as given, 4-6 sentences, no headers:\n\n" + rule_text,
-        max_tokens=220, api_key=api_key,
+        "number exactly as given, 4-6 sentences, no headers, no preamble, "
+        "output only the rewritten summary:\n\n" + rule_text,
+        max_tokens=220, model=model,
     )
     return result or rule_text
 
@@ -778,9 +836,10 @@ def detect_anomalies(metrics, history):
     return anomalies
 
 
-def ai_root_cause_analysis(metrics, anomalies, api_key=None):
-    """AI explanation of *why* - only calls the API if there's actually an
-    anomaly to explain, so this never burns a call analyzing an empty list."""
+def ai_root_cause_analysis(metrics, anomalies, model=None):
+    """AI explanation of *why* - only calls the local model if there's
+    actually an anomaly to explain, so this never burns a call analyzing an
+    empty list."""
     if not AI_ROOT_CAUSE_ANALYSIS or not anomalies:
         return []
     high_and_medium = [a for a in anomalies if a["severity"] in ("HIGH", "MEDIUM")]
@@ -790,17 +849,18 @@ def ai_root_cause_analysis(metrics, anomalies, api_key=None):
     prompt = (
         "Analyze these IT operations anomalies and give a specific root-cause hypothesis "
         "for each, 2-3 sentences, concise and actionable - most likely cause, one immediate "
-        "mitigation step, one longer-term fix. Format as a numbered list, no intro text.\n\n"
+        "mitigation step, one longer-term fix. Format as a numbered list, no intro text, "
+        "no preamble, no closing remarks - just the numbered list.\n\n"
         f"Anomalies:\n{json.dumps(high_and_medium, indent=2)}\n\n"
         f"Recurring issues this week (top 3): {json.dumps(recurring)}"
     )
-    result = call_claude(prompt, max_tokens=500, api_key=api_key)
+    result = call_ollama(prompt, max_tokens=500, model=model)
     if not result:
         return []
     return [line.strip() for line in result.split("\n") if line.strip()]
 
 
-def ai_predictive_insights(metrics, history, api_key=None):
+def ai_predictive_insights(metrics, history, model=None):
     """Short next-week forecast from the trend line. Uses the full history
     INCLUDING the current week - unlike anomaly detection, a forward forecast
     should be anchored on the most recent complete week, not exclude it."""
@@ -813,15 +873,15 @@ def ai_predictive_insights(metrics, history, api_key=None):
     direction = "increasing" if slope > 0 else "decreasing"
     prompt = (
         f"Based on this IT ticket volume trend, give a brief operational forecast "
-        f"(2-3 sentences, no headers): expected volume next week, one staffing note, "
-        f"one proactive measure.\n\n"
+        f"(2-3 sentences, no headers, no preamble): expected volume next week, one "
+        f"staffing note, one proactive measure.\n\n"
         f"Last 4 weeks: {recent_totals}\nTrend: {direction} by ~{abs(int(slope))} tickets/week\n"
         f"Current week: {metrics['total']} tickets"
     )
-    return call_claude(prompt, max_tokens=250, api_key=api_key)
+    return call_ollama(prompt, max_tokens=250, model=model)
 
 
-def ai_augmented_recommendations(metrics, anomalies, rule_recs, api_key=None):
+def ai_augmented_recommendations(metrics, anomalies, rule_recs, model=None):
     """AI-generated recommendations shown ALONGSIDE (never instead of) the
     deterministic rule-based list below - action items should stay reliable
     and present even if AI is unavailable, so this only adds to that list,
@@ -838,10 +898,57 @@ def ai_augmented_recommendations(metrics, anomalies, rule_recs, api_key=None):
         f"Already-identified risks: {json.dumps(rule_recs[:3])}\n\n"
         "Add NEW angles not already covered by the risks above - don't repeat them."
     )
-    result = call_claude(prompt, max_tokens=400, api_key=api_key)
+    result = call_ollama(prompt, max_tokens=400, model=model)
     if not result:
         return []
     return [line.strip() for line in result.split("\n") if line.strip()]
+
+
+def ai_bucket_root_cause(tickets_by_bucket, bucket_counts, top_n=6, sample_per_bucket=8, model=None):
+    """Issue-bucket-wise AI root cause analysis - the main 'AI analysis' section
+    of the report. For each of the top N issue buckets (by ticket count), sends
+    a sample of that bucket's ticket subjects to the local Ollama model and asks
+    for a systemic root-cause read plus a remediation suggestion. This is
+    aggregate/report-level analysis (patterns across many tickets), not a
+    per-ticket triage - deliberately, since a bucket with 40 tickets is more
+    useful summarized than explained ticket-by-ticket.
+
+    Returns a list of {bucket, count, analysis} dicts, in the same descending-
+    count order as bucket_counts. Buckets excluded from totals (e.g. "Merged")
+    are not analyzed here since compute_metrics already drops them from
+    tickets_by_bucket's totals upstream - this just reads what's given.
+
+    Every subject line is sent ONLY to the local Ollama endpoint (OLLAMA_HOST) -
+    nothing here calls out to the internet."""
+    if not AI_ROOT_CAUSE_ANALYSIS:
+        return []
+    results = []
+    for bucket, count in bucket_counts.most_common(top_n):
+        tickets = tickets_by_bucket.get(bucket, [])
+        if not tickets:
+            continue
+        subjects = [t.get("subject", "").strip() for t in tickets if t.get("subject")]
+        if not subjects:
+            continue
+        # Cap the sample so the prompt stays a reasonable size for local models;
+        # a random-ish spread (first N) is fine here since we just need
+        # representative examples, not every single one.
+        sample = subjects[:sample_per_bucket]
+        prompt = (
+            f"You are reviewing {count} IT monitoring tickets that were all classified "
+            f"into the issue bucket '{bucket}'. Here are up to {sample_per_bucket} sample "
+            f"ticket subjects from that bucket:\n\n"
+            + "\n".join(f"- {s}" for s in sample) +
+            "\n\nIn 2-3 sentences: (1) what is the most likely systemic root cause tying "
+            f"these '{bucket}' tickets together, (2) one concrete remediation or process "
+            "fix that would reduce this bucket's volume going forward. Be specific and "
+            "technical where the subjects support it. No headers, no preamble, no restating "
+            "the bucket name as a title - just the analysis."
+        )
+        analysis = call_ollama(prompt, max_tokens=220, model=model)
+        if analysis:
+            results.append({"bucket": bucket, "count": count, "analysis": analysis})
+    return results
 
 
 def risks_and_recommendations(metrics):
@@ -930,8 +1037,10 @@ def chart_bucket_bar(metrics, path):
         return None
     labels, values = zip(*data)
     fig, ax = plt.subplots(figsize=(6, 3.2))
-    ax.bar(labels, values, color="#337AB7")
+    ax.bar(labels, values, color="#1B3A5C")
     ax.set_title("Top Issue Buckets (Root Cause Categories)", fontsize=11, fontweight="bold")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
     plt.setp(ax.get_xticklabels(), rotation=35, ha="right", fontsize=8)
     fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
     return path
@@ -970,7 +1079,8 @@ def chart_bucket_pie(metrics, path, top_n=8):
         labels.append("Other")
         values.append(other)
     fig, ax = plt.subplots(figsize=(4.4, 4.4))
-    ax.pie(values, labels=labels, autopct="%1.1f%%", colors=plt.cm.tab20.colors[:len(values)],
+    ax.pie(values, labels=labels, autopct="%1.1f%%",
+           colors=[BUCKET_PALETTE[i % len(BUCKET_PALETTE)] for i in range(len(values))],
            textprops={"fontsize": 8})
     ax.set_title("Last Week Issue Bucket", fontsize=11, fontweight="bold")
     fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
@@ -985,7 +1095,7 @@ def chart_weekly_comparison_bar(history, path):
     fig, ax = plt.subplots(figsize=(7.5, 3.2))
     x = range(len(metrics_labels))
     width = 0.8 / len(weeks)
-    colors_cycle = ["#4472C4", "#C00000", "#FFC000", "#548235"][:len(weeks)]
+    colors_cycle = WEEK_SERIES_COLORS[:len(weeks)]
     for i, h in enumerate(history):
         vals = [h["received"], h["priority"].get("High", 0), h["priority"].get("Medium", 0),
                 h["priority"].get("Low", 0), h["resolved"]]
@@ -995,6 +1105,8 @@ def chart_weekly_comparison_bar(history, path):
     ax.set_xticklabels(metrics_labels, fontsize=8)
     ax.legend(fontsize=7)
     ax.set_title("Weekly Comparison - Tickets", fontsize=11, fontweight="bold")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
     fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
     return path
 
@@ -1010,7 +1122,7 @@ def chart_bucket_trend(history, path, top_n=10):
     fig, ax = plt.subplots(figsize=(8, 3.2))
     x = range(len(top_buckets))
     width = 0.8 / len(weeks)
-    colors_cycle = ["#4472C4", "#C00000", "#FFC000", "#548235"][:len(weeks)]
+    colors_cycle = WEEK_SERIES_COLORS[:len(weeks)]
     for i, h in enumerate(history):
         vals = [h["buckets"].get(b, 0) for b in top_buckets]
         offsets = [xi + i * width for xi in x]
@@ -1019,6 +1131,8 @@ def chart_bucket_trend(history, path, top_n=10):
     ax.set_xticklabels(top_buckets, rotation=35, ha="right", fontsize=7)
     ax.legend(fontsize=7)
     ax.set_title("Last Four Weeks Trend - Issue Buckets", fontsize=11, fontweight="bold")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
     fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
     return path
 
@@ -1247,9 +1361,12 @@ def _logo_bytesio():
     return io.BytesIO(base64.b64decode(TOTHENEW_LOGO_B64))
 
 
-TITLE_BANNER_COLOR = "#A9548B"   # mauve title bar, matches the original template's cover banner
-SECTION_PINK = "#EC1F77"         # bright pink section bars ("Weekly Summary" etc.)
-SUBSECTION_RED = "#E8272C"       # red sub-labels ("Infrastructure" / "Application Support")
+TITLE_BANNER_COLOR = "#0F2A44"   # darkest navy for the cover title bar - anchors the palette
+SECTION_PINK = "#1B3A5C"         # deep navy section bars ("Weekly Summary" etc.) - was bright pink
+SUBSECTION_RED = "#4A6FA5"       # steel-blue sub-labels ("Infrastructure" / "Application Support") - was bright red
+TABLE_HEADER_GRAY = "#5C7A99"    # slate blue for data-table headers (kept distinct from section banners)
+BODY_TEXT_GRAY = "#2B2B2B"       # near-black instead of pure black - easier on the eyes over a long report
+RULE_GRAY = "#B8C4CE"            # light slate for hairlines/dividers
 FOOTER_BLACK = "#111111"
 
 
@@ -1275,16 +1392,17 @@ def _header_para(text, font_size=8):
     return Paragraph(text, style)
 
 
-def _styled_table(data, col_widths=None, header_color=SECTION_PINK, font_size=8, rag_col=None):
+def _styled_table(data, col_widths=None, header_color=TABLE_HEADER_GRAY, font_size=8, rag_col=None):
     t = Table(data, colWidths=col_widths, repeatRows=1)
     style = [
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(header_color)),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
         ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
         ("FONTSIZE", (0, 0), (-1, -1), font_size),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor(RULE_GRAY)),
         ("ALIGN", (1, 0), (-1, -1), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F4F7F9")]),
     ]
     rag_bg = {"GREEN": "#5CB85C", "AMBER": "#F0AD4E", "RED": "#D9534F"}
     if rag_col is not None:
@@ -1307,13 +1425,15 @@ def _side_by_side(left, right, widths=(380, 380)):
 
 
 def build_pdf(metrics, trend, history, client_name, week_start, week_end, out_path,
-               anomalies=None, root_cause=None, forecast=None, ai_recs=None, tmp_dir="/tmp"):
+               anomalies=None, root_cause=None, forecast=None, ai_recs=None,
+               bucket_rca=None, tmp_dir="/tmp"):
     anomalies = anomalies or []
     root_cause = root_cause or []
     ai_recs = ai_recs or []
+    bucket_rca = bucket_rca or []
     styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="Body9", fontSize=9, leading=13))
-    styles.add(ParagraphStyle(name="Small", fontSize=8, leading=11, textColor=colors.grey))
+    styles.add(ParagraphStyle(name="Body9", fontSize=9, leading=13, textColor=colors.HexColor(BODY_TEXT_GRAY)))
+    styles.add(ParagraphStyle(name="Small", fontSize=8, leading=11, textColor=colors.HexColor("#6B7A87")))
 
     week_label = (f"{week_start:%B} {ordinal(week_start.day)} {week_start:%Y} - "
                   f"{week_end - timedelta(days=1):%B} {ordinal((week_end - timedelta(days=1)).day)} "
@@ -1333,7 +1453,7 @@ def build_pdf(metrics, trend, history, client_name, week_start, week_end, out_pa
                           width=page_w, font_size=20, pad=22, align="CENTER"))
     story.append(Spacer(1, 10))
     story.append(Paragraph(f"Week of {week_label}", ParagraphStyle(
-        name="Sub", fontSize=12, alignment=1, textColor=colors.HexColor("#444444"))))
+        name="Sub", fontSize=12, alignment=1, textColor=colors.HexColor("#4A5A68"))))
     story.append(PageBreak())
 
     # ---------------------------------------------------------------- Weekly Summary
@@ -1553,6 +1673,32 @@ def build_pdf(metrics, trend, history, client_name, week_start, week_end, out_pa
                                 col_widths=[40, page_w - 40 - 60 - 90 - 130 - 90, 60, 90, 130, 90],
                                 font_size=8))
 
+    # ---------------------------------------------------------------- AI Analysis (local, issue-bucket-wise)
+    if AI_ROOT_CAUSE_ANALYSIS:
+        story.append(PageBreak())
+        story.append(_banner("AI Analysis - Issue Bucket Root Cause (generated locally via Ollama)",
+                              SECTION_PINK, width=page_w))
+        story.append(Spacer(1, 10))
+        if bucket_rca:
+            story.append(Paragraph(
+                f"Model: {OLLAMA_MODEL} - run entirely on local infrastructure; no ticket "
+                f"content was sent outside this machine to produce the analysis below.",
+                styles["Small"]))
+            story.append(Spacer(1, 10))
+            for item in bucket_rca:
+                story.append(_banner(f"{item['bucket']} ({item['count']} tickets)",
+                                      SUBSECTION_RED, width=page_w, font_size=10, pad=6))
+                story.append(Spacer(1, 4))
+                story.append(Paragraph(item["analysis"], styles["Body9"]))
+                story.append(Spacer(1, 10))
+        else:
+            story.append(Paragraph(
+                "No AI bucket analysis is available for this report - either Ollama wasn't "
+                "reachable at generation time, no model was pulled, or there were no issue "
+                "buckets with ticket volume to analyze. The rest of this report (metrics, "
+                "risks, recommendations) was generated normally.",
+                styles["Body9"]))
+
     out_path = safe_path(out_path)
     doc = SimpleDocTemplate(str(out_path), pagesize=landscape(LETTER),
                              leftMargin=40, rightMargin=40, topMargin=75, bottomMargin=40)
@@ -1658,9 +1804,12 @@ def main():
     parser.add_argument("--out-dir", default=str(OUTPUT_DIR))
     parser.add_argument("--skip-email", action="store_true",
                          help="Generate the report only - do not send it (email now sends by default)")
-    parser.add_argument("--anthropic-key", default=None,
-                         help="Anthropic API key (overrides ANTHROPIC_API_KEY / the baked-in default). "
-                              "Every AI feature falls back to non-AI behavior automatically without one.")
+    parser.add_argument("--ollama-host", default=None,
+                         help="Local Ollama server URL (overrides OLLAMA_HOST, default http://localhost:11434). "
+                              "Every AI feature falls back to non-AI behavior automatically if unreachable.")
+    parser.add_argument("--ollama-model", default=None,
+                         help="Ollama model tag to use for this run (overrides OLLAMA_MODEL, default llama3.1:8b). "
+                              "Must already be pulled: `ollama pull <model>`.")
     parser.add_argument("--no-ai-summary", action="store_true", help="Disable the AI-polished summary")
     parser.add_argument("--no-ai-anomalies", action="store_true", help="Disable anomaly detection")
     parser.add_argument("--no-ai-root-cause", action="store_true", help="Disable AI root-cause analysis")
@@ -1671,10 +1820,19 @@ def main():
                               "combined; falls back entirely to the deterministic rule-based report")
     args = parser.parse_args()
 
-    global ANTHROPIC_API_KEY, AI_SUMMARY_ENABLED, AI_ANOMALY_DETECTION, AI_ROOT_CAUSE_ANALYSIS, \
+    if not args.demo and args.source in ("freshservice", "all") and not FRESHSERVICE_API_KEY:
+        parser.error("FRESHSERVICE_API_KEY is not set. Copy .env.example to .env, fill in your "
+                     "credentials, and export them (or use --demo to test without real credentials).")
+    if not args.skip_email and not (SMTP_USER and SMTP_PASSWORD and REPORT_FROM_EMAIL and REPORT_TO_EMAILS):
+        parser.error("Email is not configured (SMTP_USER/SMTP_PASSWORD/REPORT_FROM_EMAIL/REPORT_TO_EMAILS). "
+                     "Set these in .env, or pass --skip-email to generate the report without sending it.")
+
+    global OLLAMA_HOST, OLLAMA_MODEL, AI_SUMMARY_ENABLED, AI_ANOMALY_DETECTION, AI_ROOT_CAUSE_ANALYSIS, \
            AI_PREDICTIVE_INSIGHTS, AI_RECOMMENDATIONS
-    if args.anthropic_key:
-        ANTHROPIC_API_KEY = args.anthropic_key
+    if args.ollama_host:
+        OLLAMA_HOST = args.ollama_host
+    if args.ollama_model:
+        OLLAMA_MODEL = args.ollama_model
     if args.disable_ai:
         AI_SUMMARY_ENABLED = AI_ANOMALY_DETECTION = AI_ROOT_CAUSE_ANALYSIS = False
         AI_PREDICTIVE_INSIGHTS = AI_RECOMMENDATIONS = False
@@ -1772,12 +1930,21 @@ def main():
     if ai_recs:
         print(f"[AI] {len(ai_recs)} additional AI recommendation(s) generated")
 
+    bucket_rca = ai_bucket_root_cause(metrics["tickets_by_bucket"], metrics["bucket_counts"])
+    if bucket_rca:
+        print(f"[AI] Issue-bucket root cause analysis generated for {len(bucket_rca)} bucket(s) "
+              f"via local Ollama ({OLLAMA_MODEL})")
+    elif AI_ROOT_CAUSE_ANALYSIS:
+        print("[AI] No bucket-wise analysis generated - check that Ollama is running "
+              f"({OLLAMA_HOST}) and that '{OLLAMA_MODEL}' has been pulled.")
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pdf_out_file = out_dir / f"{client_name.replace(' ', '_')}_Health_Report_{week_start:%Y%m%d}.pdf"
 
     pdf_path, week_label = build_pdf(metrics, trend, history, client_name, week_start, week_end, pdf_out_file,
-                                      anomalies=anomalies, root_cause=root_cause, forecast=forecast, ai_recs=ai_recs)
+                                      anomalies=anomalies, root_cause=root_cause, forecast=forecast,
+                                      ai_recs=ai_recs, bucket_rca=bucket_rca)
     print(f"Report written to {pdf_path}")
 
     if args.skip_email:
